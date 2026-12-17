@@ -2,206 +2,362 @@ import yfinance as yf
 import pandas as pd
 import streamlit as st
 
+st.set_page_config(page_title="Stock Valuation Engine", layout="wide")
 st.title("Stock Valuation Engine")
-ticker_input = st.text_input("Enter a stock ticker (e.g., AAPL, MSFT, TSLA): ", value="AAPL")
 
-# Add a loading spinner while fetching data
-with st.spinner(f"Pulling financial data and calculating DCF for {ticker_input.upper()}..."):
-    target_company = yf.Ticker(ticker_input.upper())
+ticker_input = st.text_input(
+    "Enter a stock ticker (e.g., AAPL, MSFT, TSLA, SHP.JO):",
+    value="AAPL",
+).strip().upper()
 
-    income_statement = target_company.income_stmt
-    balance_sheet = target_company.balance_sheet
-    cash_flow = target_company.cashflow
+if not ticker_input:
+    st.info("Enter a valid ticker symbol above to run the valuation.")
+    st.stop()
 
-    revenue = income_statement.loc['Total Revenue']
-    operating_income = income_statement.loc['Operating Income']
-    operating_margin = operating_income / revenue
 
-    st.subheader("Financial Overview (Latest Year)")
-    col1, col2 = st.columns(2)
+# --- CACHED DATA LOADERS (Prevents Streamlit Cloud Yahoo Rate-Limits) ---
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_company_data(symbol: str) -> dict:
+    t = yf.Ticker(symbol)
 
-    with col1:
-        st.metric(label="Total Revenue", value=f"${revenue.iloc[0]:,.0f}")
-    with col2:
-        st.metric(label="Operating Margin", value=f"{operating_margin.iloc[0] * 100:.2f}%")
+    try:
+        income_stmt = t.income_stmt
+    except Exception:
+        income_stmt = pd.DataFrame()
 
-    # --- CASH FLOW VISUALIZATION ---
-    fcf = cash_flow.loc['Operating Cash Flow'] + cash_flow.loc['Capital Expenditure']
-    latest_fcf = fcf.iloc[0]
+    try:
+        balance_sheet = t.balance_sheet
+    except Exception:
+        balance_sheet = pd.DataFrame()
 
-    st.divider()
-    st.subheader("Historical Free Cash Flow")
-    
-    # Drop missing data and sort chronologically (oldest to newest)
-    fcf_clean = fcf.dropna().iloc[::-1]
-    
-    # Create dynamic columns for however many years of data yfinance returns
-    fcf_cols = st.columns(len(fcf_clean))
-    
-    for i, (date, value) in enumerate(fcf_clean.items()):
-        # Calculate Year-over-Year (YoY) growth for the delta indicator
-        if i == 0:
-            yoy_delta = None
-        else:
-            prev_val = fcf_clean.iloc[i-1]
-            yoy = ((value - prev_val) / abs(prev_val)) * 100
-            yoy_delta = f"{yoy:.2f}% YoY"
-            
-        with fcf_cols[i]:
-            # Scale to billions for clean UI rendering
-            st.metric(
-                label=f"FY {date.year}", 
-                value=f"${value / 1e9:.2f}B", 
-                delta=yoy_delta
-            )
+    try:
+        cash_flow = t.cashflow
+    except Exception:
+        cash_flow = pd.DataFrame()
 
-    # --- INTERACTIVE DCF ASSUMPTIONS ---
-    st.divider()
-    st.subheader("DCF Model Assumptions")
-    st.caption("Adjust the parameters below to stress-test the valuation.")
-    
-    colA, colB, colC = st.columns(3)
-    with colA:
-        growth_rate = st.number_input("5-Year Growth Rate (%)", value=5.0, step=0.5) / 100
-        
-    with colB:
-        # PHASE 1: Auto-WACC (CAPM)
-        auto_wacc = st.checkbox("Auto-Calculate WACC (CAPM)")
-        if auto_wacc:
-            # Fetch 10-Year Treasury Yield for Risk-Free Rate
-            try:
-                tnx = yf.Ticker("^TNX")
-                risk_free_rate = tnx.info.get('regularMarketPreviousClose', 4.0) / 100
-            except:
-                risk_free_rate = 0.042 # Fallback to 4.2% if API fails
-            
-            # Fetch stock beta
-            beta = target_company.info.get('beta', 1.0)
-            market_risk_premium = 0.055 # Standard 5.5% ERP
-            
-            # Calculate CAPM
-            discount_rate = risk_free_rate + (beta * market_risk_premium)
-            
-            st.metric("Calculated WACC", f"{discount_rate * 100:.2f}%", 
-                      help=f"Risk-Free Rate: {risk_free_rate*100:.2f}% | Beta: {beta}")
-        else:
-            discount_rate = st.number_input("Discount Rate/WACC (%)", value=9.0, step=0.5) / 100
-            
-    with colC:
-        perpetual_growth_rate = st.number_input("Perpetual Growth (%)", value=2.5, step=0.1) / 100
+    try:
+        info = t.info or {}
+    except Exception:
+        info = {}
 
-    # --- DCF MATH ---
-    projected_fcfs = []
-    for year in range(1, 6):
-        future_cash = latest_fcf * (1 + growth_rate) ** year
-        discounted_cash = future_cash / ((1 + discount_rate) ** year)
-        projected_fcfs.append(discounted_cash)
+    # Fallback price & shares if t.info is rate-limited
+    price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+    shares = info.get("sharesOutstanding")
 
-    terminal_value = (projected_fcfs[-1] * (1 + perpetual_growth_rate)) / (discount_rate - perpetual_growth_rate)
-    discounted_terminal_value = terminal_value / ((1 + discount_rate) ** 5)
+    if not price or not shares:
+        try:
+            fi = t.fast_info
+            price = price or fi.get("lastPrice") or fi.get("previousClose")
+            shares = shares or fi.get("shares")
+        except Exception:
+            pass
 
-    enterprise_value = sum(projected_fcfs) + discounted_terminal_value
+    if not price:
+        try:
+            hist = t.history(period="5d")
+            if not hist.empty:
+                price = float(hist["Close"].dropna().iloc[-1])
+        except Exception:
+            pass
 
-    # Safely pull shares outstanding and current price
-    shares_outstanding = target_company.info.get('sharesOutstanding', 1)
-    current_stock_price = target_company.info.get('currentPrice', 1)
+    return {
+        "income_stmt": income_stmt,
+        "balance_sheet": balance_sheet,
+        "cash_flow": cash_flow,
+        "info": info,
+        "price": float(price) if price else None,
+        "shares": float(shares) if shares else None,
+    }
 
-    estimated_share_price = enterprise_value / shares_outstanding
 
-    # --- VALUATION SUMMARY METRICS ---
-    st.divider()
-    st.subheader("Valuation Output")
-    
-    # Calculate margin of safety / upside
-    upside_percentage = ((estimated_share_price - current_stock_price) / current_stock_price) * 100
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_risk_free_rate() -> float:
+    try:
+        tnx = yf.Ticker("^TNX")
+        hist = tnx.history(period="5d")
+        if not hist.empty:
+            return float(hist["Close"].dropna().iloc[-1]) / 100.0
+        prev = tnx.info.get("regularMarketPreviousClose")
+        if prev:
+            return float(prev) / 100.0
+    except Exception:
+        pass
+    return 0.042  # 4.2% fallback
 
-    val_col1, val_col2, val_col3 = st.columns(3)
-    with val_col1:
-        st.metric("Current Market Price", f"${current_stock_price:,.2f}")
-    with val_col2:
-        # Dynamic Delta: Shows Green if undervalued, Red if overvalued
-        st.metric("Estimated Intrinsic Value", f"${estimated_share_price:,.2f}", 
-                  delta=f"{upside_percentage:.2f}% Implied Upside", 
-                  delta_color="normal")
-    with val_col3:
-        st.metric("Implied Enterprise Value", f"${enterprise_value / 1e9:,.2f}B")
 
-    # --- PHASE 2: SENSITIVITY ANALYSIS MATRIX ---
-    st.divider()
-    st.subheader("Sensitivity Analysis (Intrinsic Value)")
-    st.caption("Matrix showing estimated share price across WACC (Y-axis) and Terminal Growth (X-axis) variations.")
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_peer_multiples(symbols: tuple[str, ...]) -> list[dict]:
+    rows = []
+    for sym in symbols:
+        try:
+            info = yf.Ticker(sym).info or {}
+            rows.append({
+                "Ticker": sym,
+                "P/E (Trailing)": info.get("trailingPE"),
+                "P/E (Forward)": info.get("forwardPE"),
+                "EV / EBITDA": info.get("enterpriseToEbitda"),
+                "Price / Book": info.get("priceToBook"),
+            })
+        except Exception:
+            continue
+    return rows
 
-    # Generate ranges for WACC (+/- 1% in 0.5% steps) and Growth (+/- 0.5% in 0.25% steps)
-    wacc_range = [discount_rate - 0.01, discount_rate - 0.005, discount_rate, discount_rate + 0.005, discount_rate + 0.01]
-    tg_range = [perpetual_growth_rate - 0.005, perpetual_growth_rate - 0.0025, perpetual_growth_rate, perpetual_growth_rate + 0.0025, perpetual_growth_rate + 0.005]
 
-    sensitivity_table = []
-    for w in wacc_range:
-        row = []
-        for g in tg_range:
-            # Prevent division by zero or negative valuations if growth exceeds WACC
-            if w <= g:
-                row.append(0)
-                continue
-                
-            # Recalculate PV of FCFs and Terminal Value for each cell
-            temp_pv_fcfs = [(latest_fcf * (1 + growth_rate)**yr) / ((1 + w)**yr) for yr in range(1, 6)]
-            temp_tv = (temp_pv_fcfs[-1] * (1 + g)) / (w - g)
-            temp_dtv = temp_tv / ((1 + w) ** 5)
-            
-            temp_ev = sum(temp_pv_fcfs) + temp_dtv
-            temp_price = temp_ev / shares_outstanding if shares_outstanding else 0
-            row.append(temp_price)
-            
-        sensitivity_table.append(row)
+def get_row(df: pd.DataFrame, candidates: list[str]) -> pd.Series | None:
+    if df is None or df.empty:
+        return None
+    for label in candidates:
+        if label in df.index:
+            series = df.loc[label].dropna()
+            if not series.empty:
+                return series
+    return None
 
-    # Format the DataFrame into a heat map
-    df_sens = pd.DataFrame(sensitivity_table, 
-                           index=[f"{w*100:.1f}%" for w in wacc_range], 
-                           columns=[f"{g*100:.2f}%" for g in tg_range])
 
-    # Render as a styled grid on the dashboard
-    st.dataframe(
-        df_sens.style.background_gradient(cmap="RdYlGn", axis=None).format("${:.2f}"),
-        use_container_width=True
+def currency_symbol(code: str | None) -> str:
+    return {
+        "USD": "$",
+        "ZAR": "R ",
+        "ZAc": "R ",
+        "GBP": "£",
+        "EUR": "€",
+    }.get(code or "USD", f"{code} ")
+
+
+# --- FETCH & VALIDATE DATA ---
+with st.spinner(f"Pulling financial data and calculating DCF for {ticker_input}..."):
+    data = fetch_company_data(ticker_input)
+
+income_statement = data["income_stmt"]
+balance_sheet = data["balance_sheet"]
+cash_flow = data["cash_flow"]
+info = data["info"]
+
+if income_statement is None or income_statement.empty:
+    st.error(
+        f"Could not retrieve financial statements for **{ticker_input}**. "
+        "Verify the ticker symbol or retry in a minute if Yahoo Finance is rate-limiting."
     )
-    # --- PHASE 3: RELATIVE VALUATION (COMPS) ---
-    st.divider()
-    st.subheader("Relative Valuation (Comps Analysis)")
-    st.caption("Compare valuation multiples against industry peers. Lower multiples (green) typically indicate cheaper valuations.")
+    st.stop()
 
-    # Let the user input competitors
-    peer_input = st.text_input("Enter peer tickers separated by commas (e.g., MSFT, GOOG, META):", value="MSFT, GOOG")
+revenue = get_row(income_statement, ["Total Revenue", "Operating Revenue", "Revenue"])
+operating_income = get_row(income_statement, ["Operating Income", "EBIT", "Operating Profit"])
 
-    if peer_input:
-        peers = [p.strip().upper() for p in peer_input.split(',')]
-        # Combine the target company with the peers for the table
-        tickers_to_compare = [ticker_input.upper()] + peers
-        
-        comps_data = []
-        with st.spinner("Fetching real-time peer multiples..."):
-            for t in tickers_to_compare:
-                try:
-                    comp_tkr = yf.Ticker(t)
-                    info = comp_tkr.info
-                    comps_data.append({
-                        "Ticker": t,
-                        "P/E (Trailing)": info.get('trailingPE', None),
-                        "P/E (Forward)": info.get('forwardPE', None),
-                        "EV / EBITDA": info.get('enterpriseToEbitda', None),
-                        "Price / Book": info.get('priceToBook', None)
-                    })
-                except:
-                    pass # Skip quietly if a ticker is invalid
-            
-            if comps_data:
-                # Convert to DataFrame and set Ticker as the row index
-                df_comps = pd.DataFrame(comps_data).set_index("Ticker")
-                
-                # Render table: Highlights the lowest multiple in green, highest in red
-                st.dataframe(
-                    df_comps.style.format("{:.2f}", na_rep="N/A")
-                    .highlight_min(color='#a8d08d')  # Soft green
-                    .highlight_max(color='#ff9999'), # Soft red
-                    use_container_width=True
-                )
+if revenue is None:
+    st.error(f"Revenue data is unavailable for **{ticker_input}**.")
+    st.stop()
+
+curr_code = info.get("financialCurrency") or info.get("currency") or "USD"
+sym = currency_symbol(curr_code)
+
+latest_rev = float(revenue.iloc[0])
+latest_op_inc = float(operating_income.iloc[0]) if operating_income is not None else None
+latest_op_margin = (latest_op_inc / latest_rev) if (latest_op_inc is not None and latest_rev != 0) else None
+
+# --- FINANCIAL OVERVIEW ---
+st.subheader(f"Financial Overview (Latest Year) — {info.get('shortName', ticker_input)}")
+col1, col2 = st.columns(2)
+with col1:
+    st.metric(label="Total Revenue", value=f"{sym}{latest_rev:,.0f}")
+with col2:
+    margin_display = f"{latest_op_margin * 100:.2f}%" if latest_op_margin is not None else "N/A"
+    st.metric(label="Operating Margin", value=margin_display)
+
+# --- HISTORICAL FREE CASH FLOW ---
+fcf = get_row(cash_flow, ["Free Cash Flow"])
+if fcf is None:
+    ocf = get_row(cash_flow, ["Operating Cash Flow", "Total Cash From Operating Activities"])
+    capex = get_row(cash_flow, ["Capital Expenditure", "Capital Expenditures"])
+    if ocf is not None and capex is not None:
+        fcf = (ocf - capex.abs()).dropna()
+    elif ocf is not None:
+        fcf = ocf
+
+if fcf is None or fcf.empty:
+    st.error(f"Free Cash Flow data is unavailable for **{ticker_input}**, so a DCF cannot be computed.")
+    st.stop()
+
+latest_fcf = float(fcf.iloc[0])
+
+st.divider()
+st.subheader("Historical Free Cash Flow")
+
+fcf_clean = fcf.dropna().iloc[::-1]  # Chronological: oldest to newest
+fcf_cols = st.columns(len(fcf_clean))
+
+for i, (date, value) in enumerate(fcf_clean.items()):
+    if i == 0:
+        yoy_delta = None
+    else:
+        prev_val = float(fcf_clean.iloc[i - 1])
+        if abs(prev_val) > 0:
+            yoy = ((float(value) - prev_val) / abs(prev_val)) * 100
+            yoy_delta = f"{yoy:.2f}% YoY"
+        else:
+            yoy_delta = None
+
+    year_label = getattr(date, "year", str(date)[:4])
+    with fcf_cols[i]:
+        st.metric(
+            label=f"FY {year_label}",
+            value=f"{sym}{float(value) / 1e9:.2f}B",
+            delta=yoy_delta,
+        )
+
+if latest_fcf <= 0:
+    st.warning(
+        f"Latest Free Cash Flow is negative ({sym}{latest_fcf / 1e9:.2f}B). "
+        "Standard positive-growth DCF outputs will not be meaningful until cash flow turns positive."
+    )
+
+# --- INTERACTIVE DCF ASSUMPTIONS ---
+st.divider()
+st.subheader("DCF Model Assumptions")
+st.caption("Adjust the parameters below to stress-test the valuation.")
+
+colA, colB, colC = st.columns(3)
+with colA:
+    growth_rate = st.number_input("5-Year FCF Growth Rate (%)", value=5.0, step=0.5) / 100.0
+
+with colB:
+    auto_wacc = st.checkbox("Auto-Calculate WACC (CAPM)")
+    if auto_wacc:
+        risk_free_rate = fetch_risk_free_rate()
+        beta = info.get("beta")
+        beta = float(beta) if beta is not None else 1.0
+        market_risk_premium = 0.055  # Standard 5.5% ERP
+        discount_rate = risk_free_rate + (beta * market_risk_premium)
+
+        st.metric(
+            "Calculated WACC (Cost of Equity)",
+            f"{discount_rate * 100:.2f}%",
+            help=f"Risk-Free Rate (^TNX): {risk_free_rate * 100:.2f}% | Beta: {beta:.2f} | ERP: 5.50%",
+        )
+    else:
+        discount_rate = st.number_input("Discount Rate / WACC (%)", value=9.0, step=0.5) / 100.0
+
+with colC:
+    perpetual_growth_rate = st.number_input("Perpetual Growth (%)", value=2.5, step=0.1) / 100.0
+
+if discount_rate <= perpetual_growth_rate:
+    st.error("Discount Rate (WACC) must be strictly greater than Perpetual Growth Rate for the Gordon Growth formula.")
+    st.stop()
+
+# --- DCF MATH (Undiscounted Year-5 FCF for Terminal Value) ---
+undiscounted_fcfs = [latest_fcf * ((1 + growth_rate) ** yr) for yr in range(1, 6)]
+pv_fcfs = [cf / ((1 + discount_rate) ** yr) for yr, cf in enumerate(undiscounted_fcfs, start=1)]
+
+terminal_value = (undiscounted_fcfs[-1] * (1 + perpetual_growth_rate)) / (discount_rate - perpetual_growth_rate)
+discounted_terminal_value = terminal_value / ((1 + discount_rate) ** 5)
+
+enterprise_value = sum(pv_fcfs) + discounted_terminal_value
+
+# EV -> Equity Value Bridge (Cash & Debt)
+cash_row = get_row(balance_sheet, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"])
+debt_row = get_row(balance_sheet, ["Total Debt"])
+
+total_cash = float(info.get("totalCash") or (cash_row.iloc[0] if cash_row is not None else 0.0))
+total_debt = float(info.get("totalDebt") or (debt_row.iloc[0] if debt_row is not None else 0.0))
+equity_value = enterprise_value + total_cash - total_debt
+
+shares_outstanding = data["shares"]
+current_stock_price = data["price"]
+
+if not shares_outstanding or shares_outstanding <= 0:
+    st.error(f"Could not retrieve shares outstanding for **{ticker_input}**.")
+    st.stop()
+
+# Note: JSE tickers report price in cents (ZAc) while statements are in ZAR
+price_curr = info.get("currency")
+if price_curr == "ZAc" and curr_code == "ZAR" and current_stock_price:
+    current_stock_price = current_stock_price / 100.0
+
+estimated_share_price = equity_value / shares_outstanding
+
+# --- VALUATION SUMMARY METRICS ---
+st.divider()
+st.subheader("Valuation Output")
+
+val_col1, val_col2, val_col3, val_col4 = st.columns(4)
+with val_col1:
+    price_str = f"{sym}{current_stock_price:,.2f}" if current_stock_price else "N/A"
+    st.metric("Current Market Price", price_str)
+with val_col2:
+    if current_stock_price and current_stock_price > 0:
+        upside_pct = ((estimated_share_price - current_stock_price) / current_stock_price) * 100
+        delta_str = f"{upside_pct:.2f}% Implied Upside"
+    else:
+        delta_str = None
+    st.metric("Estimated Intrinsic Value", f"{sym}{estimated_share_price:,.2f}", delta=delta_str, delta_color="normal")
+with val_col3:
+    st.metric("Implied Enterprise Value", f"{sym}{enterprise_value / 1e9:,.2f}B")
+with val_col4:
+    st.metric(
+        "Implied Equity Value",
+        f"{sym}{equity_value / 1e9:,.2f}B",
+        help=f"EV ({sym}{enterprise_value / 1e9:.2f}B) + Cash ({sym}{total_cash / 1e9:.2f}B) - Debt ({sym}{total_debt / 1e9:.2f}B)",
+    )
+
+# --- SENSITIVITY ANALYSIS MATRIX ---
+st.divider()
+st.subheader("Sensitivity Analysis (Intrinsic Share Price)")
+st.caption("Estimated share price across WACC (rows) and Terminal Growth (columns).")
+
+wacc_range = [discount_rate + step for step in (-0.01, -0.005, 0.0, 0.005, 0.01)]
+tg_range = [perpetual_growth_rate + step for step in (-0.005, -0.0025, 0.0, 0.0025, 0.005)]
+
+sensitivity_table = []
+for w in wacc_range:
+    row = []
+    for g in tg_range:
+        if w <= g or w <= 0:
+            row.append(None)
+            continue
+        temp_pv = [cf / ((1 + w) ** yr) for yr, cf in enumerate(undiscounted_fcfs, start=1)]
+        temp_tv = (undiscounted_fcfs[-1] * (1 + g)) / (w - g)
+        temp_dtv = temp_tv / ((1 + w) ** 5)
+        temp_eq = sum(temp_pv) + temp_dtv + total_cash - total_debt
+        row.append(temp_eq / shares_outstanding)
+    sensitivity_table.append(row)
+
+df_sens = pd.DataFrame(
+    sensitivity_table,
+    index=[f"{w * 100:.2f}%" for w in wacc_range],
+    columns=[f"{g * 100:.2f}%" for g in tg_range],
+)
+
+try:
+    st.dataframe(
+        df_sens.style.background_gradient(cmap="RdYlGn", axis=None).format(f"{sym}{{:.2f}}", na_rep="N/A"),
+        use_container_width=True,
+    )
+except Exception:
+    st.dataframe(df_sens.style.format(f"{sym}{{:.2f}}", na_rep="N/A"), use_container_width=True)
+
+# --- RELATIVE VALUATION (COMPS) ---
+st.divider()
+st.subheader("Relative Valuation (Comps Analysis)")
+st.caption("Compare valuation multiples against peers. Lower multiples (green) typically indicate cheaper valuations.")
+
+peer_input = st.text_input(
+    "Enter peer tickers separated by commas (e.g., MSFT, GOOG, META):",
+    value="MSFT, GOOG",
+)
+
+if peer_input.strip():
+    peers = [p.strip().upper() for p in peer_input.split(",") if p.strip()]
+    tickers_to_compare = tuple(dict.fromkeys([ticker_input] + peers))
+
+    with st.spinner("Fetching peer multiples..."):
+        comps_data = fetch_peer_multiples(tickers_to_compare)
+
+    if comps_data:
+        df_comps = pd.DataFrame(comps_data).set_index("Ticker")
+        st.dataframe(
+            df_comps.style.format("{:.2f}", na_rep="N/A")
+            .highlight_min(color="#a8d08d")
+            .highlight_max(color="#ff9999"),
+            use_container_width=True,
+        )
+    else:
+        st.info("No peer multiples could be retrieved right now.")
