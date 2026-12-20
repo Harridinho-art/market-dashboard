@@ -19,9 +19,11 @@ st.markdown(
         border: 1px solid #e2e8f0;
         border-top: 4px solid #2563eb;
         border-radius: 8px;
-        padding: 18px;
+        padding: 18px 16px;
         text-align: center;
         margin-bottom: 12px;
+        position: relative;
+        overflow: visible;
     }
     .metric-label {
         font-size: 13px;
@@ -29,6 +31,10 @@ st.markdown(
         font-weight: 700;
         text-transform: uppercase;
         letter-spacing: 0.03em;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
     }
     .metric-value {
         font-size: 28px;
@@ -46,12 +52,71 @@ st.markdown(
         font-weight: 700;
         color: #0f172a;
     }
-    .tooltip-text {
+    /* Hover tooltip badge */
+    .tip-wrap {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        cursor: help;
+    }
+    .tip-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background-color: #e2e8f0;
+        color: #334155;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: none;
+        line-height: 1;
+    }
+    .tip-wrap:hover .tip-icon {
+        background-color: #2563eb;
+        color: #ffffff;
+    }
+    .tip-bubble {
+        visibility: hidden;
+        opacity: 0;
+        width: 230px;
+        background-color: #0f172a;
+        color: #f8fafc;
+        text-align: left;
+        border-radius: 6px;
+        padding: 10px 12px;
+        position: absolute;
+        z-index: 9999;
+        bottom: 135%;
+        left: 50%;
+        transform: translateX(-50%);
+        transition: opacity 0.15s ease;
         font-size: 12px;
-        color: #64748b;
-        margin-top: 8px;
-        font-style: italic;
-        line-height: 1.35;
+        font-weight: 400;
+        text-transform: none;
+        letter-spacing: normal;
+        line-height: 1.45;
+        box-shadow: 0 8px 20px rgba(15, 23, 42, 0.25);
+        pointer-events: none;
+    }
+    .tip-bubble::after {
+        content: "";
+        position: absolute;
+        top: 100%;
+        left: 50%;
+        margin-left: -6px;
+        border-width: 6px;
+        border-style: solid;
+        border-color: #0f172a transparent transparent transparent;
+    }
+    .tip-wrap:hover .tip-bubble {
+        visibility: visible;
+        opacity: 1;
+    }
+    .inline-term {
+        border-bottom: 1px dotted #64748b;
+        cursor: help;
     }
     .warning-box {
         background-color: #fffbeb;
@@ -98,6 +163,26 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# Short hover explanations shared across cards and tables
+METRIC_HELP = {
+    "DIO": (
+        "Days Inventory Outstanding: Average number of days stock sits before being sold. "
+        "Higher DIO means more cash is tied up in inventory."
+    ),
+    "DSO": (
+        "Days Sales Outstanding: Average number of days it takes to collect cash after a sale. "
+        "Higher DSO means slower customer collections."
+    ),
+    "DPO": (
+        "Days Payable Outstanding: Average number of days the business takes to pay suppliers. "
+        "Higher DPO means more free supplier financing."
+    ),
+    "CCC": (
+        "Cash Conversion Cycle (DIO + DSO - DPO): Net days cash is tied up in operations. "
+        "Positive = funding gap; Negative = customers pay before suppliers are due."
+    ),
+}
 
 st.title("Corporate Liquidity: Working Capital & Stress-Test Engine")
 st.markdown(
@@ -192,7 +277,12 @@ def process_working_capital(file_bytes, file_name, t_symbol):
             buf = io.BytesIO(file_bytes)
             df_raw = pd.read_csv(buf) if file_name.lower().endswith(".csv") else pd.read_excel(buf)
             df_raw.columns = [str(c).strip() for c in df_raw.columns]
-            val_map = dict(zip(df_raw["Metric"].astype(str).str.strip().str.lower(), pd.to_numeric(df_raw["Amount"], errors="coerce")))
+            val_map = dict(
+                zip(
+                    df_raw["Metric"].astype(str).str.strip().str.lower(),
+                    pd.to_numeric(df_raw["Amount"], errors="coerce"),
+                )
+            )
 
             inventory = float(val_map.get("inventory", 0.0) or 0.0)
             receivables = float(val_map.get("accounts receivable", val_map.get("receivables", 0.0)) or 0.0)
@@ -248,7 +338,11 @@ def process_working_capital(file_bytes, file_name, t_symbol):
             common_cols = sorted(set(bs.columns).intersection(set(inc.columns)))
             for col in common_cols:
                 r_val = float(rev_s[col]) if (rev_s is not None and col in rev_s.index and pd.notna(rev_s[col])) else None
-                c_val = abs(float(cogs_s[col])) if (cogs_s is not None and col in cogs_s.index and pd.notna(cogs_s[col])) else (r_val * 0.6 if r_val else None)
+                c_val = (
+                    abs(float(cogs_s[col]))
+                    if (cogs_s is not None and col in cogs_s.index and pd.notna(cogs_s[col]))
+                    else (r_val * 0.6 if r_val else None)
+                )
                 i_val = float(inv_s[col]) if (inv_s is not None and col in inv_s.index and pd.notna(inv_s[col])) else 0.0
                 ar_val = float(rec_s[col]) if (rec_s is not None and col in rec_s.index and pd.notna(rec_s[col])) else 0.0
                 ap_val = float(pay_s[col]) if (pay_s is not None and col in pay_s.index and pd.notna(pay_s[col])) else 0.0
@@ -299,6 +393,58 @@ def process_working_capital(file_bytes, file_name, t_symbol):
         return None
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_live_peers(symbols):
+    rows = []
+    for sym_code in symbols:
+        try:
+            t = yf.Ticker(sym_code)
+            bs = t.balance_sheet
+            inc = t.income_stmt
+            if bs is None or bs.empty or inc is None or inc.empty:
+                continue
+
+            inv_s = get_row(bs, ["Inventory", "Finished Goods"])
+            rec_s = get_row(bs, ["Accounts Receivable", "Receivables"])
+            pay_s = get_row(bs, ["Accounts Payable", "Payables"])
+            rev_s = get_row(inc, ["Total Revenue", "Operating Revenue", "Revenue"])
+            cogs_s = get_row(inc, ["Cost Of Revenue", "Cost Of Goods Sold", "Reconciled Cost Of Revenue"])
+
+            if rev_s is None:
+                continue
+
+            rev = float(rev_s.iloc[0])
+            cogs = abs(float(cogs_s.iloc[0])) if cogs_s is not None else rev * 0.6
+            if rev <= 0 or cogs <= 0:
+                continue
+
+            inv = float(inv_s.iloc[0]) if inv_s is not None else 0.0
+            rec = float(rec_s.iloc[0]) if rec_s is not None else 0.0
+            pay = float(pay_s.iloc[0]) if pay_s is not None else 0.0
+
+            p_dio = (inv / cogs) * 365.0
+            p_dso = (rec / rev) * 365.0
+            p_dpo = (pay / cogs) * 365.0
+
+            try:
+                name = (t.info or {}).get("shortName") or sym_code
+            except Exception:
+                name = sym_code
+
+            rows.append(
+                {
+                    "Company": f"{name} ({sym_code})",
+                    "DIO": p_dio,
+                    "DSO": p_dso,
+                    "DPO": p_dpo,
+                    "CCC": p_dio + p_dso - p_dpo,
+                }
+            )
+        except Exception:
+            continue
+    return rows
+
+
 file_bytes = uploaded_file.getvalue() if uploaded_file is not None else None
 file_name = uploaded_file.name if uploaded_file is not None else ""
 
@@ -331,8 +477,11 @@ additional_funding_req = max(0.0, stress_nwc - data["Base_NWC"])
 total_financing_cost = stress_facility * (borrowing_rate / 100.0)
 incremental_financing_cost = additional_funding_req * (borrowing_rate / 100.0)
 
-# Primary sensitivity check (largest cash impact per 1-day shift)
-primary_lever = "Inventory / Payables (COGS-driven)" if data["Daily_COGS"] >= data["Daily_Sales"] else "Receivables (Revenue-driven)"
+primary_lever = (
+    "Inventory / Payables (COGS-driven)"
+    if data["Daily_COGS"] >= data["Daily_Sales"]
+    else "Receivables (Revenue-driven)"
+)
 
 # --- 5. EXECUTIVE SUMMARY ---
 st.markdown(
@@ -342,8 +491,10 @@ st.markdown(
         <div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 20px;">
             <div style="flex: 1; min-width: 240px;">
                 <strong>Base Cycle Parameters</strong><br>
-                • CCC: <strong>{data['CCC']:.1f} days</strong><br>
-                • Inventory (DIO): {data['DIO']:.1f} days &nbsp;|&nbsp; Receivables (DSO): {data['DSO']:.1f} days &nbsp;|&nbsp; Payables (DPO): {data['DPO']:.1f} days<br>
+                • <span class="inline-term" title="{METRIC_HELP['CCC']}">CCC</span>: <strong>{data['CCC']:.1f} days</strong><br>
+                • <span class="inline-term" title="{METRIC_HELP['DIO']}">DIO</span>: {data['DIO']:.1f} days &nbsp;|&nbsp;
+                  <span class="inline-term" title="{METRIC_HELP['DSO']}">DSO</span>: {data['DSO']:.1f} days &nbsp;|&nbsp;
+                  <span class="inline-term" title="{METRIC_HELP['DPO']}">DPO</span>: {data['DPO']:.1f} days<br>
                 • Net Working Capital Tied Up: <strong>{sym} {data['Base_NWC']:,.0f}</strong><br>
                 • Primary Cash Sensitivity: {primary_lever}
             </div>
@@ -384,42 +535,36 @@ st.markdown(
     f"**Operational Cash Risk Classification:** <span style='color:{risk_color}; font-weight:700;'>{risk_text}</span>",
     unsafe_allow_html=True,
 )
+st.caption("Hover over the (?) icon on DIO, DSO, DPO, or CCC for a quick explanation of what each metric means.")
 
 c1, c2, c3, c4 = st.columns(4)
 
 
-def metric_html(label, days, cash_val, delta_days, desc, accent="#2563eb", value_color="#1e3a8a"):
+def metric_html(label, days, cash_val, delta_days, tooltip_text, accent="#2563eb", value_color="#1e3a8a"):
     return f"""
     <div class="metric-card" style="border-top-color: {accent};">
-        <div class="metric-label">{label}</div>
+        <div class="metric-label">
+            <span>{label}</span>
+            <span class="tip-wrap" title="{tooltip_text}">
+                <span class="tip-icon">?</span>
+                <span class="tip-bubble">{tooltip_text}</span>
+            </span>
+        </div>
         <div class="metric-value" style="color: {value_color};">{days:.1f} Days</div>
         <div class="metric-sub">{delta_days:+.1f} Days vs Base</div>
         <div class="metric-cash">{sym} {cash_val:,.0f}</div>
-        <div class="tooltip-text">{desc}</div>
     </div>
     """
 
 
 with c1:
     st.markdown(
-        metric_html(
-            "DIO (Inventory)",
-            new_dio,
-            stress_inv_val,
-            new_dio - data["DIO"],
-            "Avg. days inventory sits before sale. Higher DIO ties up more cash.",
-        ),
+        metric_html("DIO (Inventory)", new_dio, stress_inv_val, new_dio - data["DIO"], METRIC_HELP["DIO"]),
         unsafe_allow_html=True,
     )
 with c2:
     st.markdown(
-        metric_html(
-            "DSO (Receivables)",
-            new_dso,
-            stress_rec_val,
-            new_dso - data["DSO"],
-            "Avg. days to collect cash after a sale. Higher DSO slows cash inflows.",
-        ),
+        metric_html("DSO (Receivables)", new_dso, stress_rec_val, new_dso - data["DSO"], METRIC_HELP["DSO"]),
         unsafe_allow_html=True,
     )
 with c3:
@@ -429,7 +574,7 @@ with c3:
             new_dpo,
             -stress_pay_val,
             new_dpo - data["DPO"],
-            "Avg. days taken to pay suppliers. Higher DPO provides more supplier financing.",
+            METRIC_HELP["DPO"],
             accent="#16a34a",
             value_color="#15803d",
         ),
@@ -443,14 +588,20 @@ with c4:
             new_ccc,
             stress_nwc,
             new_ccc - data["CCC"],
-            "Net operational funding cycle. Positive = cash required; Negative = supplier-funded.",
+            METRIC_HELP["CCC"],
             accent=ccc_accent,
             value_color=ccc_accent,
         ),
         unsafe_allow_html=True,
     )
 
-# --- 7. OPERATING CYCLE TIMELINE ---
+if new_ccc < 0 and stress_nwc > 0:
+    st.caption(
+        "Note: Because Receivables scale with Revenue while Payables scale with Cost of Revenue (COGS), "
+        "high-margin companies can show a negative CCC in days alongside a positive Net Working Capital balance in currency."
+    )
+
+# --- 7. OPERATING CYCLE TIMELINE (COLLISION-FREE LABELS) ---
 st.markdown('<h2 class="section-header">3. Operating Cycle Timeline</h2>', unsafe_allow_html=True)
 st.caption("Supplier -> Inventory -> Customer -> Cash. Highlighted band shows the net Cash Conversion Cycle.")
 
@@ -459,7 +610,7 @@ timeline_fig = go.Figure()
 
 timeline_fig.add_trace(
     go.Scatter(
-        x=[0, max_day + 10],
+        x=[0, max_day * 1.05],
         y=[0, 0],
         mode="lines",
         line=dict(color="#94a3b8", width=3),
@@ -467,26 +618,14 @@ timeline_fig.add_trace(
     )
 )
 
-events = [
-    ("Day 0:<br>Inventory Purchased", 0.0, "#0f172a", "bottom center"),
-    (f"Day {new_dpo:.1f}:<br>Supplier Paid", new_dpo, "#dc2626", "top center"),
-    (f"Day {new_dio:.1f}:<br>Inventory Sold", new_dio, "#2563eb", "bottom center"),
-    (f"Day {(new_dio + new_dso):.1f}:<br>Customer Cash Received", new_dio + new_dso, "#16a34a", "top center"),
+# Stagger labels above/below so markers that are close together (e.g. Day 0 and small DIO) never overlap
+raw_events = [
+    ("Day 0:<br>Inventory Purchased", 0.0, "#0f172a"),
+    (f"Day {new_dio:.1f}:<br>Inventory Sold", new_dio, "#2563eb"),
+    (f"Day {(new_dio + new_dso):.1f}:<br>Customer Cash Received", new_dio + new_dso, "#16a34a"),
+    (f"Day {new_dpo:.1f}:<br>Supplier Paid", new_dpo, "#dc2626"),
 ]
-
-for label, x_val, color, pos in events:
-    timeline_fig.add_trace(
-        go.Scatter(
-            x=[x_val],
-            y=[0],
-            mode="markers+text",
-            marker=dict(size=14, color=color, line=dict(color="white", width=2)),
-            text=[label],
-            textposition=pos,
-            textfont=dict(color="#0f172a", size=12),
-            showlegend=False,
-        )
-    )
+sorted_events = sorted(raw_events, key=lambda item: item[1])
 
 ccc_start = min(new_dpo, new_dio + new_dso)
 ccc_end = max(new_dpo, new_dio + new_dso)
@@ -496,26 +635,58 @@ label_color = "#b91c1c" if new_ccc > 0 else "#15803d"
 timeline_fig.add_shape(
     type="rect",
     x0=ccc_start,
-    y0=-0.06,
+    y0=-0.045,
     x1=ccc_end,
-    y1=0.06,
+    y1=0.045,
     line=dict(width=0),
     fillcolor=band_color,
     opacity=0.28,
 )
 timeline_fig.add_annotation(
     x=(ccc_start + ccc_end) / 2.0,
-    y=0.14,
+    y=0.25,
     text=f"<b>CCC: {new_ccc:.1f} days ({'Cash Gap' if new_ccc > 0 else 'Cash Surplus'})</b>",
     showarrow=False,
     font=dict(size=14, color=label_color),
 )
 
+# Alternate label y-positions cleanly (-0.15, +0.13, -0.15, +0.13)
+y_offsets = [-0.15, 0.13, -0.15, 0.13]
+for idx, (label, x_val, color) in enumerate(sorted_events):
+    y_pos = y_offsets[idx % len(y_offsets)]
+    timeline_fig.add_trace(
+        go.Scatter(
+            x=[x_val, x_val],
+            y=[0, y_pos * 0.65],
+            mode="lines",
+            line=dict(color=color, width=1.5, dash="dot"),
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+    timeline_fig.add_trace(
+        go.Scatter(
+            x=[x_val],
+            y=[0],
+            mode="markers",
+            marker=dict(size=13, color=color, line=dict(color="white", width=2)),
+            showlegend=False,
+            hovertemplate=f"{label.replace('<br>', ' ')}<extra></extra>",
+        )
+    )
+    timeline_fig.add_annotation(
+        x=x_val,
+        y=y_pos,
+        text=label,
+        showarrow=False,
+        font=dict(color="#0f172a", size=12),
+    )
+
 timeline_fig.update_layout(
-    height=260,
-    xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-max_day * 0.1, max_day * 1.15]),
-    yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.26, 0.26]),
-    margin=dict(l=20, r=20, t=20, b=20),
+    height=280,
+    xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-max_day * 0.12, max_day * 1.16]),
+    yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.28, 0.32]),
+    margin=dict(l=20, r=20, t=15, b=15),
     plot_bgcolor="white",
     paper_bgcolor="white",
 )
@@ -570,22 +741,36 @@ with tab_hist:
         hist_df = pd.DataFrame(data["History"])
         st.caption(f"Reported annual working capital efficiency for {data['Name']}.")
     else:
-        st.caption("Simulated multi-year trend (upload multi-year statements or use a live ticker for reported history).")
+        st.caption("Simulated multi-year trend (use a live ticker for reported multi-year history).")
         hist_df = pd.DataFrame(
             {
                 "Year": ["FY-3", "FY-2", "FY-1", "Current"],
-                "DIO": [max(0, data["DIO"] - 6), max(0, data["DIO"] - 4), max(0, data["DIO"] - 2), data["DIO"]],
-                "DSO": [max(0, data["DSO"] - 1.5), max(0, data["DSO"] - 1.0), max(0, data["DSO"] - 0.5), data["DSO"]],
+                "DIO": [max(0.0, data["DIO"] - 6), max(0.0, data["DIO"] - 4), max(0.0, data["DIO"] - 2), data["DIO"]],
+                "DSO": [max(0.0, data["DSO"] - 1.5), max(0.0, data["DSO"] - 1.0), max(0.0, data["DSO"] - 0.5), data["DSO"]],
                 "DPO": [data["DPO"] + 2.0, data["DPO"] + 1.2, data["DPO"] + 0.5, data["DPO"]],
             }
         )
         hist_df["CCC"] = hist_df["DIO"] + hist_df["DSO"] - hist_df["DPO"]
 
     trend_fig = go.Figure()
-    trend_fig.add_trace(go.Scatter(x=hist_df["Year"], y=hist_df["DIO"], mode="lines+markers", name="DIO", line=dict(color="#2563eb", width=2.5)))
-    trend_fig.add_trace(go.Scatter(x=hist_df["Year"], y=hist_df["DSO"], mode="lines+markers", name="DSO", line=dict(color="#d97706", width=2.5)))
-    trend_fig.add_trace(go.Scatter(x=hist_df["Year"], y=hist_df["DPO"], mode="lines+markers", name="DPO", line=dict(color="#16a34a", width=2.5)))
-    trend_fig.add_trace(go.Scatter(x=hist_df["Year"], y=hist_df["CCC"], mode="lines+markers", name="CCC", line=dict(color="#dc2626", width=3.5, dash="dash")))
+    trend_fig.add_trace(
+        go.Scatter(x=hist_df["Year"], y=hist_df["DIO"], mode="lines+markers", name="DIO", line=dict(color="#2563eb", width=2.5))
+    )
+    trend_fig.add_trace(
+        go.Scatter(x=hist_df["Year"], y=hist_df["DSO"], mode="lines+markers", name="DSO", line=dict(color="#d97706", width=2.5))
+    )
+    trend_fig.add_trace(
+        go.Scatter(x=hist_df["Year"], y=hist_df["DPO"], mode="lines+markers", name="DPO", line=dict(color="#16a34a", width=2.5))
+    )
+    trend_fig.add_trace(
+        go.Scatter(
+            x=hist_df["Year"],
+            y=hist_df["CCC"],
+            mode="lines+markers",
+            name="CCC",
+            line=dict(color="#dc2626", width=3.5, dash="dash"),
+        )
+    )
 
     trend_fig.update_layout(
         height=350,
@@ -597,19 +782,188 @@ with tab_hist:
     st.plotly_chart(trend_fig, use_container_width=True)
 
 with tab_peer:
-    st.caption("Illustrative benchmark comparison against sector profiles.")
-    peer_df = pd.DataFrame(
-        {
-            "Company": [data["Name"], "Direct Peer (Lean Cycle)", "Sector Peer (Extended Cycle)", "Illustrative Median"],
-            "DIO": [data["DIO"], data["DIO"] * 0.85, data["DIO"] * 1.25, data["DIO"] * 1.05],
-            "DSO": [data["DSO"], data["DSO"] * 0.80, data["DSO"] * 1.30, data["DSO"] * 1.10],
-            "DPO": [data["DPO"], data["DPO"] * 0.95, data["DPO"] * 1.10, data["DPO"] * 0.90],
-        }
+    peer_tickers_raw = st.text_input(
+        "Compare against live peer tickers (optional, comma-separated):",
+        value="",
+        placeholder="e.g., AAPL, GOOG, ORCL  or  PIK.JO, SPP.JO",
+        help="Leave blank to view illustrative sector profiles, or enter live Yahoo Finance peer tickers.",
     )
-    peer_df["CCC"] = peer_df["DIO"] + peer_df["DSO"] - peer_df["DPO"]
+
+    peer_rows = [
+        {
+            "Company": f"{data['Name']} (Target)",
+            "DIO": data["DIO"],
+            "DSO": data["DSO"],
+            "DPO": data["DPO"],
+            "CCC": data["CCC"],
+        }
+    ]
+
+    if peer_tickers_raw.strip():
+        peer_list = tuple(dict.fromkeys(p.strip().upper() for p in peer_tickers_raw.split(",") if p.strip() and p.strip().upper() != ticker))
+        with st.spinner("Fetching live peer working capital metrics..."):
+            live_peers = fetch_live_peers(peer_list)
+
+        if live_peers:
+            peer_rows.extend(live_peers)
+            peers_only_df = pd.DataFrame(live_peers)
+            peer_rows.append(
+                {
+                    "Company": "Peer Median",
+                    "DIO": float(peers_only_df["DIO"].median()),
+                    "DSO": float(peers_only_df["DSO"].median()),
+                    "DPO": float(peers_only_df["DPO"].median()),
+                    "CCC": float(peers_only_df["CCC"].median()),
+                }
+            )
+            benchmark_note = "Live financial statement comparison. Hover over DIO, DSO, DPO, or CCC column headers for definitions."
+        else:
+            st.warning("Could not retrieve live data for those peer tickers. Showing illustrative sector profiles instead.")
+            peer_tickers_raw = ""
+
+    if not peer_tickers_raw.strip():
+        peer_rows.extend(
+            [
+                {
+                    "Company": "Direct Peer (Lean Cycle)",
+                    "DIO": data["DIO"] * 0.85,
+                    "DSO": data["DSO"] * 0.80,
+                    "DPO": data["DPO"] * 0.95,
+                    "CCC": (data["DIO"] * 0.85) + (data["DSO"] * 0.80) - (data["DPO"] * 0.95),
+                },
+                {
+                    "Company": "Sector Peer (Extended Cycle)",
+                    "DIO": data["DIO"] * 1.25,
+                    "DSO": data["DSO"] * 1.30,
+                    "DPO": data["DPO"] * 1.10,
+                    "CCC": (data["DIO"] * 1.25) + (data["DSO"] * 1.30) - (data["DPO"] * 1.10),
+                },
+                {
+                    "Company": "Illustrative Sector Median",
+                    "DIO": data["DIO"] * 1.05,
+                    "DSO": data["DSO"] * 1.10,
+                    "DPO": data["DPO"] * 0.90,
+                    "CCC": (data["DIO"] * 1.05) + (data["DSO"] * 1.10) - (data["DPO"] * 0.90),
+                },
+            ]
+        )
+        benchmark_note = (
+            "Illustrative sector profiles shown by default (enter peer tickers above for live comps). "
+            "Hover over DIO, DSO, DPO, or CCC column headers for definitions."
+        )
+
+    peer_df = pd.DataFrame(peer_rows)
+
     st.dataframe(
-        peer_df.style.format({col: "{:.1f}" for col in ["DIO", "DSO", "DPO", "CCC"]}),
+        peer_df,
         use_container_width=True,
         hide_index=True,
+        column_config={
+            "Company": st.column_config.TextColumn("Company"),
+            "DIO": st.column_config.NumberColumn("DIO", format="%.1f d", help=METRIC_HELP["DIO"]),
+            "DSO": st.column_config.NumberColumn("DSO", format="%.1f d", help=METRIC_HELP["DSO"]),
+            "DPO": st.column_config.NumberColumn("DPO", format="%.1f d", help=METRIC_HELP["DPO"]),
+            "CCC": st.column_config.NumberColumn("CCC", format="%.1f d", help=METRIC_HELP["CCC"]),
+        },
     )
-    st.caption
+    st.caption(
+        f"{benchmark_note} Working capital norms vary substantially across industries (e.g., food retail vs. software vs. heavy industrials)."
+    )
+
+with tab_ledger:
+    if uploaded_file is not None:
+        st.success("Internal ERP data loaded from your uploaded file.")
+    else:
+        st.info(
+            f"Public Reporting Notice: Individual customer and supplier invoices are confidential. "
+            f"The sample sub-ledgers below are scaled to match {data['Name']}'s reported balance sheet."
+        )
+
+        seed = int(hashlib.md5(ticker.encode()).hexdigest(), 16) % (2**32)
+        rng = np.random.default_rng(seed)
+        today = datetime.today()
+
+        ar_balance = data["Receivables"] if data["Receivables"] > 0 else 5_000_000
+        ar_size = int(rng.integers(4, 9))
+        ar_weights = rng.random(ar_size)
+        ar_amounts = (ar_weights / ar_weights.sum()) * ar_balance
+        industries = [
+            "Mining & Resources",
+            "Technology & IT",
+            "Logistics & Freight",
+            "Retail & Wholesale",
+            "Manufacturing",
+            "Energy & Utilities",
+            "Healthcare",
+        ]
+        ar_data = pd.DataFrame(
+            {
+                "Customer ID": [f"CUST-{ticker[:3]}-{rng.integers(1000, 9999)}" for _ in range(ar_size)],
+                "Industry": rng.choice(industries, ar_size),
+                "Invoice Date": [(today - timedelta(days=int(d))).strftime("%Y-%m-%d") for d in rng.integers(5, 120, ar_size)],
+                "Amount": ar_amounts,
+            }
+        )
+
+        ap_balance = data["Payables"] if data["Payables"] > 0 else 4_000_000
+        ap_size = int(rng.integers(3, 7))
+        ap_weights = rng.random(ap_size)
+        ap_amounts = (ap_weights / ap_weights.sum()) * ap_balance
+        vendor_cats = [
+            "Raw Materials",
+            "Logistics & Shipping",
+            "Cloud Infrastructure",
+            "Consulting & Advisory",
+            "Heavy Machinery",
+            "Legal & Compliance",
+        ]
+        ap_data = pd.DataFrame(
+            {
+                "Vendor ID": [f"VEND-{ticker[:3]}-{rng.integers(1000, 9999)}" for _ in range(ap_size)],
+                "Category": rng.choice(vendor_cats, ap_size),
+                "Due Date": [(today + timedelta(days=int(d))).strftime("%Y-%m-%d") for d in rng.integers(-10, 45, ap_size)],
+                "Amount": ap_amounts,
+            }
+        )
+
+        inv_balance = data["Inventory"] if data["Inventory"] > 0 else 6_000_000
+        inv_size = int(rng.integers(3, 6))
+        inv_weights = rng.random(inv_size)
+        inv_amounts = (inv_weights / inv_weights.sum()) * inv_balance
+        locations = [
+            "eMalahleni Central Depot",
+            "Richards Bay Terminal",
+            "Johannesburg Logistics Hub",
+            "Durban Port Siding",
+            "Cape Town DC",
+            "Kusile Storage Facility",
+        ]
+        inv_data = pd.DataFrame(
+            {
+                "SKU": [f"SKU-{ticker}-{rng.integers(1000, 9999)}" for _ in range(inv_size)],
+                "Warehouse Location": rng.choice(locations, inv_size, replace=False),
+                "Total Value": inv_amounts,
+                "Units on Hand": rng.integers(100, 25000, inv_size),
+            }
+        )
+        inv_data["Unit Cost"] = inv_data["Total Value"] / inv_data["Units on Hand"]
+
+        tab_l_ar, tab_l_ap, tab_l_inv = st.tabs(
+            ["Accounts Receivable (A/R)", "Accounts Payable (A/P)", "Inventory Valuation"]
+        )
+        with tab_l_ar:
+            st.dataframe(ar_data.style.format({"Amount": f"{sym} {{:,.0f}}"}), use_container_width=True, hide_index=True)
+        with tab_l_ap:
+            st.dataframe(ap_data.style.format({"Amount": f"{sym} {{:,.0f}}"}), use_container_width=True, hide_index=True)
+        with tab_l_inv:
+            st.dataframe(
+                inv_data.style.format(
+                    {
+                        "Total Value": f"{sym} {{:,.0f}}",
+                        "Unit Cost": f"{sym} {{:,.2f}}",
+                        "Units on Hand": "{:,.0f}",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
